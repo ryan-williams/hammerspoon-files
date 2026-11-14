@@ -356,10 +356,20 @@ end
 local EXTRA_KEYWORDS = {
     ["❌"] = { "red x", "red cross", "wrong", "no", "cancel" },
     ["🙏"] = { "thank you hands", "thanks", "thank you", "gratitude", "namaste" },
+    ["↗"] = { "ur", "ne", "upper right", "up right" },
+    ["↖"] = { "ul", "nw", "upper left", "up left" },
+    ["↘"] = { "dr", "se", "lower right", "down right" },
+    ["↙"] = { "dl", "sw", "lower left", "down left" },
 }
 
+-- Strip variation selectors (U+FE0E text / U+FE0F emoji presentation), so "↗︎",
+-- "↗️" and "↗" compare equal. The emoji db stores "↗️"; the Unicode db "↗".
+local function baseChar(s)
+    return (s:gsub("\u{FE0F}", ""):gsub("\u{FE0E}", ""))
+end
+
 local function appendExtraKeywords(bits, char)
-    local extra = EXTRA_KEYWORDS[char]
+    local extra = EXTRA_KEYWORDS[char] or EXTRA_KEYWORDS[baseChar(char)]
     if not extra then return end
     for _, kw in ipairs(extra) do bits[#bits + 1] = kw end
 end
@@ -589,6 +599,7 @@ local function buildPickerChoices()
             subText        = subText,
             char           = char,
             _prio          = 1,  -- curated + emoji outrank the bulk Unicode db
+            _base          = baseChar(char),
             _triggers      = triggerSet,
             _textLower     = text:lower(),
             -- Search on a plain-space-joined variant so the display SUB_SEP
@@ -597,6 +608,11 @@ local function buildPickerChoices()
         })
         seenChar[char] = true
     end
+
+    -- The emoji and Unicode dbs name some chars differently ("↗️" up-right
+    -- arrow vs "↗" north east arrow); each row also indexes the other's name.
+    local unicodeByChar = {}
+    for _, u in ipairs(loadUnicodeDb()) do unicodeByChar[u.char] = u end
 
     -- 2. The full emoji database (gemoji), skipping any already shown above
     for _, e in ipairs(loadEmojiDb()) do
@@ -612,6 +628,8 @@ local function buildPickerChoices()
             for _, t in ipairs(tags) do
                 if t and t ~= "" then table.insert(bits, t) end
             end
+            local u = unicodeByChar[baseChar(e.emoji)]
+            if u then table.insert(bits, u.name) end
             appendExtraKeywords(bits, e.emoji)
             local text    = rowText(name, aliases[1] or e.emoji, e.emoji)
             local subText = table.concat(bits, SUB_SEP)
@@ -620,6 +638,7 @@ local function buildPickerChoices()
                 text           = text,
                 subText        = subText,
                 char           = e.emoji,
+                _base          = baseChar(e.emoji),
                 _prio          = 1,  -- curated + emoji outrank the bulk Unicode db
                 _textLower     = text:lower(),
                 _subTextLower  = withStems(table.concat(bits, " "):lower()),
@@ -634,11 +653,18 @@ local function buildPickerChoices()
     for _, e in ipairs(loadUnicodeDb()) do
         if not seenChar[e.char] then
             local bits = { e.name, e.block, "U+" .. e.cp }
+            local em = emojiByChar[e.char .. "\u{FE0F}"]
+            if em then
+                if em.description then table.insert(bits, em.description) end
+                for _, a in ipairs(em.aliases or {}) do table.insert(bits, ":" .. a .. ":") end
+            end
+            appendExtraKeywords(bits, e.char)
             table.insert(choices, {
                 image          = imageForChar(e.char),
                 text           = e.name,
                 subText        = table.concat(bits, SUB_SEP),
                 char           = e.char,
+                _base          = e.char,
                 _prio          = 0,  -- bulk db: below curated + emoji
                 _textLower     = e.name,  -- already lowercase from generator
                 _subTextLower  = withStems(table.concat(bits, " "):lower()),
@@ -749,6 +775,11 @@ local function scoreToken(qLower, choice)
     -- middle dot). Beats even exact text match — if you paste the character,
     -- you're clearly looking for that character.
     if qLower == choice.char then return W.literal_char end
+    -- Pasted char with a different (or no) variation selector: still literal.
+    -- Only short non-ASCII queries can be a single char; skip the gsubs otherwise.
+    if #qLower <= 8 and qLower:byte(1) >= 0x80 and baseChar(qLower) == choice._base then
+        return W.literal_char
+    end
     local penalty = choice._triggers and choice._triggers[qLower]
     if penalty then return W.trigger - penalty end
     local t = choice._textLower
