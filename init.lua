@@ -359,8 +359,7 @@ end)
 -- Apply multi-monitor layout (same as cmd-ctrl-m)
 k:bind('', 'm', function()
   local laptop = findscreen({'Color LCD', 'Built%-in Retina Display'})
-  -- Updated to catch more monitor variations
-  local external = findscreen({'LG', 'DELL U3415W', 'DELL U2715H', 'SB220Q'})
+  local external = findExternalScreen(laptop)
 
   if laptop == nil or external == nil then
     -- Show detailed debug info when screens aren't found
@@ -696,6 +695,21 @@ function msg(m)
   hs.alert(m)
 end
 
+-- Choose the largest external screen when more than one is connected.
+function findExternalScreen(laptop)
+  local selected, largestArea = nil, -1
+  for _, screen in ipairs(hs.screen.allScreens()) do
+    if (not laptop or screen:id() ~= laptop:id()) and not isSmallScreen(screen) then
+      local f = screen:frame()
+      local area = f.w * f.h
+      if area > largestArea then
+        selected, largestArea = screen, area
+      end
+    end
+  end
+  return selected
+end
+
 function findscreen(...)
   if type(...) == 'string' then
     local screen = hs.screen.find(...)
@@ -726,8 +740,7 @@ hs.hotkey.bind(
     { 'cmd', 'ctrl' }, 'm',
     function()
       local laptop = findscreen({'Color LCD', 'Built%-in Retina Display'})
-      -- Updated to catch more monitor variations
-      local external = findscreen({'LG', 'DELL U3415W', 'DELL U2715H', 'SB220Q'})
+      local external = findExternalScreen(laptop)
 
       if laptop == nil or external == nil then
         -- Show detailed debug info when screens aren't found
