@@ -308,17 +308,71 @@ local function loadDescriptions()
     return descs
 end
 
-local emojiDbCache = nil
-local function loadEmojiDb()
-    if emojiDbCache ~= nil then return emojiDbCache end
-    local dir = debug.getinfo(1, "S").source:sub(2):match("(.*/)")
-    local path = (dir or "") .. "data/emoji.json"
-    local f = io.open(path, "r")
-    if not f then emojiDbCache = {}; return emojiDbCache end
+-- Serialize plain data (strings, numbers, booleans, nested tables) as Lua
+-- source.
+local function serializeLua(v, out)
+    local t = type(v)
+    if t == "string" then
+        out[#out + 1] = string.format("%q", v)
+    elseif t == "number" or t == "boolean" then
+        out[#out + 1] = tostring(v)
+    elseif t == "table" then
+        out[#out + 1] = "{"
+        local n = #v
+        for i = 1, n do serializeLua(v[i], out); out[#out + 1] = "," end
+        for k, x in pairs(v) do
+            if not (math.type(k) == "integer" and k >= 1 and k <= n) then
+                out[#out + 1] = "["; serializeLua(k, out); out[#out + 1] = "]="
+                serializeLua(x, out); out[#out + 1] = ","
+            end
+        end
+        out[#out + 1] = "}"
+    else
+        out[#out + 1] = "nil"
+    end
+end
+
+-- Load a bundled `data/<name>.json` array. `hs.json.decode` of the two dbs
+-- takes ~1.8s (bridging through NSJSONSerialization), while PUC-Lua parses the
+-- same data as Lua source in a few ms. So the decoded table is cached as
+-- `<configdir>/cache/<name>.lua`, rebuilt whenever the JSON is newer.
+local DATA_DIR = (debug.getinfo(1, "S").source:sub(2):match("(.*/)") or "") .. "data/"
+local function loadJsonDb(name)
+    local jsonPath = DATA_DIR .. name .. ".json"
+    local cacheDir = hs.fs and hs.configdir and (hs.configdir .. "/cache")
+    local cachePath = cacheDir and (cacheDir .. "/" .. name .. ".lua")
+    if cachePath then
+        local jm = hs.fs.attributes(jsonPath, "modification")
+        local cm = hs.fs.attributes(cachePath, "modification")
+        if jm and cm and cm >= jm then
+            local ok, data = pcall(dofile, cachePath)
+            if ok and type(data) == "table" then return data end
+        end
+    end
+    local f = io.open(jsonPath, "r")
+    if not f then return {} end
     local content = f:read("*all")
     f:close()
     local ok, data = pcall(hs.json.decode, content)
-    emojiDbCache = (ok and type(data) == "table") and data or {}
+    if not (ok and type(data) == "table") then return {} end
+    if cachePath then
+        hs.fs.mkdir(cacheDir)
+        local out = { "return " }
+        serializeLua(data, out)
+        local tmpPath = cachePath .. ".tmp"
+        local w = io.open(tmpPath, "w")
+        if w then
+            w:write(table.concat(out), "\n")
+            w:close()
+            os.rename(tmpPath, cachePath)
+        end
+    end
+    return data
+end
+
+local emojiDbCache = nil
+local function loadEmojiDb()
+    if emojiDbCache == nil then emojiDbCache = loadJsonDb("emoji") end
     return emojiDbCache
 end
 
@@ -338,15 +392,7 @@ end
 -- ‰, ‡, †, ∴, ∎, etc.). Rebuild with `python3 data/gen_unicode.py`.
 local unicodeDbCache = nil
 local function loadUnicodeDb()
-    if unicodeDbCache ~= nil then return unicodeDbCache end
-    local dir = debug.getinfo(1, "S").source:sub(2):match("(.*/)")
-    local path = (dir or "") .. "data/unicode.json"
-    local f = io.open(path, "r")
-    if not f then unicodeDbCache = {}; return unicodeDbCache end
-    local content = f:read("*all")
-    f:close()
-    local ok, data = pcall(hs.json.decode, content)
-    unicodeDbCache = (ok and type(data) == "table") and data or {}
+    if unicodeDbCache == nil then unicodeDbCache = loadJsonDb("unicode") end
     return unicodeDbCache
 end
 
@@ -420,8 +466,14 @@ end
 -- NSUserDefaults — no SQLite needed.
 local HISTORY_KEY = "unicode.picker.history"
 
+-- Both histories are read once and kept in memory: an `hs.settings.get` of
+-- either table costs 20-30ms, which was paid on every picker open and (for the
+-- query history) on every keystroke.
+local historyCache = nil
+
 local function loadHistory()
-    return hs.settings.get(HISTORY_KEY) or {}
+    if not historyCache then historyCache = hs.settings.get(HISTORY_KEY) or {} end
+    return historyCache
 end
 
 local function recordPick(char)
@@ -433,14 +485,26 @@ local function recordPick(char)
     hs.settings.set(HISTORY_KEY, history)
 end
 
+-- Most recently picked char, or nil if nothing has been picked yet.
+local function lastPicked()
+    local best, bestLast = nil, -1
+    for char, e in pairs(loadHistory()) do
+        if (e.last or 0) > bestLast then best, bestLast = char, e.last or 0 end
+    end
+    return best
+end
+
 -- Query-conditioned pick history: which char did the user pick, given the
 -- query text at pick time? Used to bias ranking so a repeatedly-picked result
 -- floats up when its query (or a related prefix) is typed again.
 -- Shape: { [query_lower] = { [char] = { count, last } } }
 local QUERY_HISTORY_KEY = "unicode.picker.query_history"
 
+local queryHistoryCache = nil
+
 local function loadQueryHistory()
-    return hs.settings.get(QUERY_HISTORY_KEY) or {}
+    if not queryHistoryCache then queryHistoryCache = hs.settings.get(QUERY_HISTORY_KEY) or {} end
+    return queryHistoryCache
 end
 
 local function recordQueryPick(query, char)
@@ -594,7 +658,6 @@ local function buildPickerChoices()
             end
         end
         table.insert(choices, {
-            image          = imageForChar(char),
             text           = text,
             subText        = subText,
             char           = char,
@@ -634,7 +697,6 @@ local function buildPickerChoices()
             local text    = rowText(name, aliases[1] or e.emoji, e.emoji)
             local subText = table.concat(bits, SUB_SEP)
             table.insert(choices, {
-                image          = imageForChar(e.emoji),
                 text           = text,
                 subText        = subText,
                 char           = e.emoji,
@@ -660,7 +722,6 @@ local function buildPickerChoices()
             end
             appendExtraKeywords(bits, e.char)
             table.insert(choices, {
-                image          = imageForChar(e.char),
                 text           = e.name,
                 subText        = table.concat(bits, SUB_SEP),
                 char           = e.char,
@@ -889,13 +950,37 @@ local pickLogPath = (hs.configdir or ((os.getenv("HOME") or ".") .. "/.hammerspo
 -- callback to read (only one picker is open at a time).
 local lastSlate = nil
 
+-- Handing rows to hs.chooser (and its first render) costs roughly linearly in
+-- row count, and ~4600 rows made each open take ~200ms. Nobody scrolls past
+-- the first screenful, so the empty-query list shows the top MRU_ROWS by MRU
+-- and a filtered list shows the top MAX_ROWS.
+local MRU_ROWS = 100
+local MAX_ROWS = 200
+local mruTop = {}
+
+-- Glyph images are rendered lazily: only rows actually handed to the chooser
+-- need one, and rendering all ~4600 up front blocked HS for ~3.5s.
+local function withImages(rows)
+    for _, c in ipairs(rows) do
+        if not c.image then c.image = imageForChar(c.char) end
+    end
+    return rows
+end
+
+local function refreshMruTop()
+    sortChoicesByMRU(pickerChoicesCache)
+    mruTop = {}
+    for i = 1, math.min(MRU_ROWS, #pickerChoicesCache) do mruTop[i] = pickerChoicesCache[i] end
+    withImages(mruTop)
+end
+
 -- Build the queryChangedCallback bound to a specific chooser + choice list.
 -- Extracted so we can install it either up-front (warm cache) or after the
 -- cold-cache build finishes.
 local function makeQueryCallback(chooser, choices)
     return function(query)
         if query == "" then
-            chooser:choices(choices)
+            chooser:choices(mruTop)
             return
         end
         local q = query:lower()
@@ -914,8 +999,8 @@ local function makeQueryCallback(chooser, choices)
             return a.idx < b.idx
         end)
         local filtered = {}
-        for j, x in ipairs(scored) do filtered[j] = x.c end
-        chooser:choices(filtered)
+        for j = 1, math.min(MAX_ROWS, #scored) do filtered[j] = scored[j].c end
+        chooser:choices(withImages(filtered))
         -- Snapshot the top-K with per-feature breakdown for pick logging. Cheap:
         -- recompute components for K rows only, leaving the scoring loop lean.
         local rows = {}
@@ -953,28 +1038,63 @@ local function ensureChoicesCache()
     if pickerChoicesCache then return end
     local t0 = hs.timer.secondsSinceEpoch()
     pickerChoicesCache = buildPickerChoices()
+    refreshMruTop()
     print(string.format("[unicode] built %d picker choices in %.2fs",
         #pickerChoicesCache, hs.timer.secondsSinceEpoch() - t0))
 end
 
-function M.show_picker()
-    local chooser
-    chooser = hs.chooser.new(function(choice)
-        -- Guard: the "loading…" placeholder row has no `.char`, so a stray
-        -- Enter while we're still building is a no-op instead of a silent
-        -- dismiss with nothing typed.
-        if not choice or not choice.char then return end
+-- Render the remaining images in small chunks in the background, so typed
+-- queries rarely hit an unrendered row, without blocking HS for seconds.
+local IMAGE_CHUNK = 50
+local imageFillTimer = nil  -- holds the pending chunk timer so it isn't GC'd
+local function fillImagesInBackground()
+    local i = 1
+    local t0 = hs.timer.secondsSinceEpoch()
+    local function step()
+        local stop = math.min(i + IMAGE_CHUNK - 1, #pickerChoicesCache)
+        for j = i, stop do
+            local c = pickerChoicesCache[j]
+            if not c.image then c.image = imageForChar(c.char) end
+        end
+        i = stop + 1
+        if i <= #pickerChoicesCache then
+            imageFillTimer = hs.timer.doAfter(0.05, step)
+        else
+            imageFillTimer = nil
+            print(string.format("[unicode] rendered picker images in %.2fs (wall)",
+                hs.timer.secondsSinceEpoch() - t0))
+        end
+    end
+    imageFillTimer = hs.timer.doAfter(0.05, step)
+end
+
+-- One chooser, reused across opens (`hs.chooser.new` per open cost ~5ms).
+local chooser = nil
+
+local function onPick(choice)
+    -- Guard: the "loading…" placeholder row has no `.char`, so a stray
+    -- Enter while we're still building is a no-op instead of a silent
+    -- dismiss with nothing typed.
+    if not choice or not choice.char then return end
+    local q = (chooser:query() or ""):lower()
+    hs.eventtap.keyStrokes(choice.char)
+    -- Bookkeeping (settings writes, log append, MRU re-sort) runs after the
+    -- char is typed, and leaves the MRU list ready for the next open.
+    hs.timer.doAfter(0, function()
         recordPick(choice.char)
-        local q = (chooser:query() or ""):lower()
         recordQueryPick(q, choice.char)
         logPick(q, choice.char)
-        hs.eventtap.keyStrokes(choice.char)
+        refreshMruTop()
     end)
+end
+
+function M.show_picker()
+    if not chooser then chooser = hs.chooser.new(onPick) end
+    chooser:query("")
 
     if pickerChoicesCache then
-        sortChoicesByMRU(pickerChoicesCache)
-        chooser:choices(pickerChoicesCache)
         chooser:queryChangedCallback(makeQueryCallback(chooser, pickerChoicesCache))
+        chooser:choices(mruTop)
         chooser:show()
         return
     end
@@ -992,10 +1112,9 @@ function M.show_picker()
     chooser:show()
     hs.timer.doAfter(0, function()
         ensureChoicesCache()
-        sortChoicesByMRU(pickerChoicesCache)
         local qcb = makeQueryCallback(chooser, pickerChoicesCache)
         chooser:queryChangedCallback(qcb)
-        chooser:choices(pickerChoicesCache)
+        chooser:choices(mruTop)
         chooser:placeholderText("")
         -- If the user typed while we were building, apply that query now —
         -- the callback we just registered wouldn't fire retroactively.
@@ -1004,17 +1123,46 @@ function M.show_picker()
     end)
 end
 
+-- Type the most recently picked char without opening the picker. Waits for
+-- the hotkey's modifiers to be released first, so the target app doesn't see
+-- an option/shift-modified keystroke.
+function M.insert_last()
+    local char = lastPicked()
+    if not char then
+        hs.alert.show("No picker history yet", 1)
+        return
+    end
+    local deadline = hs.timer.secondsSinceEpoch() + 1
+    local function fire()
+        local mods = hs.eventtap.checkKeyboardModifiers()
+        if (mods.alt or mods.shift or mods.cmd or mods.ctrl)
+            and hs.timer.secondsSinceEpoch() < deadline then
+            hs.timer.doAfter(0.02, fire)
+            return
+        end
+        hs.eventtap.keyStrokes(char)
+        recordPick(char)
+    end
+    fire()
+end
+
 -- Expose for debugging / manual reset.
 function M.clear_picker_history()
+    historyCache, queryHistoryCache = {}, {}
     hs.settings.set(HISTORY_KEY, {})
     hs.settings.set(QUERY_HISTORY_KEY, {})
+    if pickerChoicesCache then refreshMruTop() end
     hs.alert.show("Unicode picker history cleared", 1)
 end
 
 -- Prebuild picker choices ~1s after module load so the first hotkey press
--- doesn't hang while we render ~4600 canvas images. Deferred so it doesn't
--- lengthen `hs.reload()`; if the user beats the timer, show_picker's alert
--- fallback covers it.
-hs.timer.doAfter(1.0, ensureChoicesCache)
+-- doesn't wait on the build, then render row images in the background.
+-- Deferred so it doesn't lengthen `hs.reload()`; if the user beats the timer,
+-- show_picker's "Building…" row covers it. The timer is held on `M`: an
+-- unreferenced hs.timer can be garbage-collected before it fires.
+M._prebuildTimer = hs.timer.doAfter(1.0, function()
+    ensureChoicesCache()
+    fillImagesInBackground()
+end)
 
 return M

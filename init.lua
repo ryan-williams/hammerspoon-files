@@ -1239,6 +1239,7 @@ if unicodeOk then
   unicode.setup()
   hs.hotkey.bind({"ctrl", "shift"}, "u", function() unicode.toggle_debug() end)
   hs.hotkey.bind({"alt"}, ";", function() unicode.show_picker() end)
+  hs.hotkey.bind({"alt", "shift"}, ";", function() unicode.insert_last() end)
 else
   print("Unicode module failed: " .. tostring(unicode))
 end
@@ -1286,6 +1287,11 @@ if actionsOk then
     keywords = "emoji character symbol arrow",
     hotkey_label = actions.hotkey_label("alt", ";"),
   }, function() if unicodeOk then unicode.show_picker() end end)
+  actions.register("unicode.insert_last", {
+    name = "Insert Last Picked Character", group = "Text",
+    keywords = "emoji unicode repeat again previous",
+    hotkey_label = actions.hotkey_label({ "alt", "shift" }, ";"),
+  }, function() if unicodeOk then unicode.insert_last() end end)
   actions.register("unicode.debug.toggle", {
     name = "Toggle Unicode Expander Debug", group = "Debug",
     keywords = "unicode logger trigger",
